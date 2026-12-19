@@ -59,6 +59,7 @@ pub mod fetch_targets;
 pub mod fetch_workers;
 pub mod fetcher;
 pub mod git_index;
+pub mod git_progress;
 pub mod git_resolve;
 pub mod git_source;
 pub mod http_client;
@@ -102,6 +103,7 @@ pub mod single_flight;
 pub mod source_lookup;
 pub mod sparse_index;
 pub(crate) mod split_debuginfo;
+pub mod split_dwarf_dir;
 pub mod target_filter;
 mod target_validation;
 pub mod target_versions;
@@ -180,8 +182,11 @@ impl RustAdapter {
     pub fn resolve_target_dir(manifest_path: &Path, opt: &RustBuildOptions) -> Result<PathBuf> {
         let target_dir = Self::resolve_target_dir_without_tags(manifest_path, opt)?;
 
-        // Ensure target directory has CACHEDIR.TAG and .gitignore so IDEs/tools treat it as build cache
-        if opt.target_dir.is_none() {
+        // Ensure target directory has CACHEDIR.TAG and .gitignore so IDEs/tools treat it as build cache.
+        // Not for a plan that only inspects (`mitts metadata`), which Cargo never writes for:
+        // `--filter-platform` made a `target/<triple>` that cargo-nextest took for the output
+        // of a `--target` build.
+        if opt.target_dir.is_none() && !opt.inspect_only {
             let _ = Self::ensure_target_dir_tags(&target_dir);
         }
         Ok(target_dir)
