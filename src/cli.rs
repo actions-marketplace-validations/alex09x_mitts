@@ -343,6 +343,12 @@ impl Commands {
             Commands::Coverage(args) | Commands::LlvmCov(args) => Some(args.cache_dir.clone()),
             Commands::Run(args) => Some(args.build_args.cache_dir.clone()),
             Commands::Doc(args) | Commands::Rustdoc(args) => Some(args.cache_dir.clone()),
+            Commands::Cmake(args) => match &args.command {
+                cmake::CmakeCommand::Build(build) if !build.no_cache => {
+                    Some(build.cache_dir.clone())
+                }
+                _ => None,
+            },
             _ => None,
         }
     }

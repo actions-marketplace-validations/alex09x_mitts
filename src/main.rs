@@ -120,6 +120,10 @@ fn main() -> ExitCode {
             }
         }
     }
+    let cache = cli.command.cache_use();
+    if let Some(dir) = &cache {
+        mitts::core::cache_retire::before_build(dir.as_deref());
+    }
     let code = match cli.command {
         Commands::Build(ref args) => handle_build(args),
         Commands::Rustc(ref args) => handle_rustc(args),
@@ -182,7 +186,7 @@ fn main() -> ExitCode {
     }
 
     // After the command has released the cache: keep the cache under its size limit.
-    if let Some(cache_dir) = cli.command.cache_use() {
+    if let Some(cache_dir) = cache {
         mitts::core::auto_gc::run_if_due(cache_dir.as_deref());
     }
 
