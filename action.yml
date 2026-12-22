@@ -48,7 +48,13 @@ runs:
         set -euo pipefail
         # The installer is the one shipped with this action's own ref and verifies the
         # release archive against its published SHA-256 sums before installing.
-        sh "$GITHUB_ACTION_PATH/site/install.sh"
+        # Runners sometimes lose the download, so it gets three attempts.
+        for attempt in 1 2 3; do
+          if sh "$GITHUB_ACTION_PATH/site/install.sh"; then break; fi
+          [ "$attempt" -lt 3 ] || { echo 'Mitts could not be installed after 3 attempts.' >&2; exit 1; }
+          echo "Mitts installation failed (attempt $attempt of 3); trying again." >&2
+          sleep $((attempt * ${SETUP_MITTS_RETRY_SECONDS:-10}))
+        done
         printf '%s\n' "$MITTS_INSTALL_ROOT/bin" >> "$GITHUB_PATH"
         version=$("$MITTS_INSTALL_ROOT/bin/mitts" --version | awk '{print $2}')
         printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
@@ -82,7 +88,7 @@ runs:
         printf 'SETUP_MITTS_CACHE=%s\n' "$CACHE_ENABLED" >> "$GITHUB_ENV"
     - id: restore
       if: inputs.cache == 'true'
-      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.dir.outputs.cache-dir }}
         key: ${{ env.SETUP_MITTS_CACHE_LINE }}
