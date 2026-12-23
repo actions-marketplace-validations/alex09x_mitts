@@ -11,10 +11,9 @@
 mod options;
 
 use crate::adapter::RustAdapter;
-use crate::cli::diagnostic::render_compiler_diagnostics;
+use crate::cli::build_progress;
 use crate::cli::message_format::{self, MessageFormat};
 use crate::cli::terminal::TerminalGuard;
-pub use crate::cli::test_progress::create_test_progress_callback;
 use crate::cli::ui::Ui;
 use anstream::eprintln;
 use clap::Args;
@@ -252,7 +251,7 @@ pub fn handle_test(args: &TestArgs) -> i32 {
     };
 
     if let Err(err) =
-        crate::adapter::rust::test_selection::validate_test_options(&opt, &root_manifest, &root_dir)
+        crate::adapter::rust::test_selection::validate_test_options(&opt, &root_manifest)
     {
         eprintln!("error: {:#}", err);
         if args.message_format.is_json() {
@@ -280,9 +279,9 @@ pub fn handle_test(args: &TestArgs) -> i32 {
     } else if args.message_format.is_short() {
         message_format::short_progress()
     } else if args.quiet {
-        crate::cli::build::create_quiet_progress_callback()
+        build_progress::compiler_output_only()
     } else {
-        create_test_progress_callback(progress.clone())
+        build_progress::callback(progress.clone(), "Compiling tests...", "mitts::test")
     });
     let build_start = std::time::Instant::now();
     let build_res = RustAdapter::build(&opt);
@@ -306,26 +305,11 @@ pub fn handle_test(args: &TestArgs) -> i32 {
     let tests_run = crate::adapter::rust::target_versions::TestRun::of(&plan.target_directory);
 
     if args.message_format.is_json() {
-        // The test executables, as Cargo reports them; cargo-nextest finds tests this way.
-        if result.success {
-            for record in super::test_runner::artifacts::records(&plan, &root_dir) {
-                println!("{record}");
-            }
-        }
         message_format::emit_build_finished(result.success);
     }
 
+    // The build has shown what failed.
     if !result.success {
-        if args.message_format == MessageFormat::Human {
-            let dur = format!("{:.2}s", start.elapsed().as_secs_f64());
-            if !args.quiet {
-                Ui::stage_start("❌", &format!("Test compilation failed [{}]", profile));
-            }
-            render_compiler_diagnostics(&result.stderr, is_verbose);
-            if !args.quiet {
-                Ui::finish_failed(profile, &dur, "compilation errors");
-            }
-        }
         if std::env::var_os("MITTS_TIMINGS").is_some() || args.verbose > 0 {
             crate::core::metrics::print_timings(
                 compile_duration,

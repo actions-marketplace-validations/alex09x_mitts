@@ -33,6 +33,9 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
+mod placed;
+pub(crate) use placed::Placed;
+
 /// Cached-output prefix of split debug-info files inside an action-cache entry.
 pub(crate) const PREFIX: &str = "debuginfo-out";
 
@@ -132,11 +135,13 @@ pub(crate) fn remappable(path: &Path) -> bool {
 }
 
 /// A top-level file rustc writes beside its outputs when debug info is split, or (MSVC)
-/// the program database the linker writes beside an executable or DLL.
-fn is_debuginfo_file(name: &str) -> bool {
+/// the program database the linker writes beside an executable or DLL. What
+/// `mitts rustc -- --emit asm` (or `llvm-ir`, `mir`, `llvm-bc`) asks for lies there too, and
+/// tools such as `cargo asm` look for it in `deps`.
+fn is_side_file(name: &str) -> bool {
     matches!(
         Path::new(name).extension().and_then(|e| e.to_str()),
-        Some("dwo" | "dwp" | "o" | "pdb")
+        Some("dwo" | "dwp" | "o" | "pdb" | "s" | "ll" | "mir" | "bc")
     )
 }
 
@@ -156,7 +161,7 @@ fn is_collectable(rel: &Path) -> bool {
         .collect::<Option<Vec<_>>>()
         .unwrap_or_default();
     match parts.as_slice() {
-        [file] => is_debuginfo_file(file),
+        [file] => is_side_file(file),
         [bundle, _, ..] => is_bundle(bundle),
         _ => false,
     }
@@ -182,7 +187,7 @@ fn staged_files(staging: &Path) -> Result<Vec<PathBuf>> {
             continue;
         }
         let kind = entry.file_type()?;
-        if kind.is_file() && is_debuginfo_file(&name) {
+        if kind.is_file() && is_side_file(&name) {
             out.push(PathBuf::from(&name));
         } else if kind.is_dir() && is_bundle(&name) {
             files_under(&entry.path(), Path::new(&name), &mut out)?;
@@ -260,11 +265,12 @@ pub(crate) fn collect(
     deps_dir: &Path,
     dest_binary: Option<&Path>,
     dwarf_dir: Option<&Path>,
+    placed: &Placed,
 ) -> Result<Vec<CachedOutput>> {
     let mut outputs = Vec::new();
     for rel in staged_files(staging)? {
         let (hash, size) = cas.store_file(&staging.join(&rel))?;
-        place(cas, &hash, &destination(&rel, deps_dir, dest_binary))?;
+        placed.put(cas, &hash, &destination(&rel, deps_dir, dest_binary))?;
         outputs.push(CachedOutput {
             relative_path: Path::new(PREFIX).join(&rel),
             cas_hash: hash,
@@ -289,15 +295,6 @@ fn by_name(files: &[CachedOutput]) -> Vec<(PathBuf, CachedOutput)> {
             Some((rel.to_path_buf(), o.clone()))
         })
         .collect()
-}
-
-fn place(cas: &ContentAddressedStore, hash: &str, dest: &Path) -> Result<()> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let _ = fs::remove_file(dest);
-    cas.restore_object(hash, dest, false)
-        .with_context(|| format!("placing debug info {}", dest.display()))
 }
 
 /// Splits an entry's outputs into the rest and the split debug-info files.
@@ -325,6 +322,7 @@ pub(crate) fn restore(
     deps_dir: &Path,
     dest_binary: Option<&Path>,
     dwarf_dir: Option<&Path>,
+    placed: &Placed,
 ) -> bool {
     valid_entry(files)
         && files.iter().all(|o| {
@@ -332,7 +330,9 @@ pub(crate) fn restore(
                 .relative_path
                 .strip_prefix(PREFIX)
                 .unwrap_or(Path::new(""));
-            place(cas, &o.cas_hash, &destination(rel, deps_dir, dest_binary)).is_ok()
+            placed
+                .put(cas, &o.cas_hash, &destination(rel, deps_dir, dest_binary))
+                .is_ok()
         })
         && dwarf_dir.is_none_or(|dir| super::split_dwarf_dir::place(cas, &by_name(files), dir))
 }

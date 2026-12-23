@@ -27,6 +27,7 @@ pub fn discover_test_binaries(
     root_dir: &Path,
 ) -> Result<(DiscoveredBinaries, usize)> {
     let mut test_binaries = Vec::new();
+    let mut order = HashMap::new();
     let mut cli_binaries = HashMap::new();
     let mut pkg_cli_bins: HashMap<String, Vec<(String, PathBuf)>> = HashMap::new();
 
@@ -36,6 +37,7 @@ pub fn discover_test_binaries(
             if action.id.contains("::test:") || action.id.contains("::custom-test:") {
                 for out in &action.outputs {
                     if is_executable_binary(out) {
+                        order.insert(out.clone(), run_order(&action.id, &action.env));
                         test_binaries.push((
                             action.description.clone(),
                             out.clone(),
@@ -105,42 +107,26 @@ pub fn discover_test_binaries(
         .unwrap_or_else(|| PathBuf::from("Cargo.toml"));
     let mut manifest_test_target_count = 0;
 
-    let root_toml = crate::adapter::rust::manifest::CargoToml::from_file(&root_manifest)
-        .with_context(|| format!("failed to read root manifest {}", root_manifest.display()))?;
-    let members = root_toml
-        .discover_workspace_members(root_dir)
-        .with_context(|| {
+    let members =
+        crate::adapter::rust::workspace_members::members(&root_manifest).with_context(|| {
             format!(
                 "failed to discover workspace members for {}",
                 root_dir.display()
             )
         })?;
-    for (pkg_name, pkg_dir) in members {
-        if opt.exclude.iter().any(|ex| ex == &pkg_name) {
+    for member in members {
+        if !crate::adapter::rust::test_selection::may_be_tested(opt, &member.name) {
             continue;
         }
-        if opt.selected_package_names().next().is_some()
-            && !opt.selected_package_names().any(|name| name == pkg_name)
-        {
-            continue;
-        }
-        let member_manifest = pkg_dir.join("Cargo.toml");
-        let toml = crate::adapter::rust::manifest::CargoToml::from_file(&member_manifest)
-            .with_context(|| {
-                format!(
-                    "failed to read workspace member manifest {}",
-                    member_manifest.display()
-                )
-            })?;
-        let mut test_targets = toml.discover_test_targets(&pkg_dir);
+        let mut test_targets = member.manifest.discover_test_targets(&member.dir);
         if opt.selects_benches() {
-            test_targets.extend(toml.discover_bench_targets(&pkg_dir));
+            test_targets.extend(member.manifest.discover_bench_targets(&member.dir));
         }
         crate::adapter::rust::test_selection::select_test_targets(&mut test_targets, opt);
         manifest_test_target_count += test_targets.len();
     }
 
-    test_binaries.sort_by(|a, b| a.1.cmp(&b.1));
+    test_binaries.sort_by(|a, b| (order.get(&a.1), &a.1).cmp(&(order.get(&b.1), &b.1)));
     test_binaries.dedup_by(|a, b| a.1 == b.1);
 
     Ok((
@@ -150,6 +136,22 @@ pub fn discover_test_binaries(
         },
         manifest_test_target_count,
     ))
+}
+
+/// Where Cargo runs this test executable: packages by name, and in a package the library's unit
+/// tests, then those of each binary, then the integration tests by name. A run that stops at the
+/// first failure reports the same one, and a broken unit test before the longer tests (#395).
+fn run_order(action_id: &str, env: &HashMap<String, String>) -> (String, String, u8, String) {
+    use crate::adapter::rust::manifest_models::TestRole;
+    let (package_id, unit) = action_id.split_once("::").unwrap_or((action_id, ""));
+    let target = unit.split(':').nth(1).unwrap_or(unit);
+    let (rank, name) = match crate::adapter::rust::test_selection::test_role(target) {
+        TestRole::LibUnit => (0, String::new()),
+        TestRole::BinUnit(bin) => (1, bin),
+        _ => (2, target.to_string()),
+    };
+    let package = env.get("CARGO_PKG_NAME").cloned().unwrap_or_default();
+    (package, package_id.to_string(), rank, name)
 }
 
 pub(super) fn is_executable_binary(path: &Path) -> bool {

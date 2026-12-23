@@ -16,7 +16,6 @@ where
     #[serde(untagged)]
     enum Helper {
         Str(String),
-        #[allow(dead_code)]
         Bool(bool),
         Inherited {
             #[serde(default)]
@@ -27,6 +26,9 @@ where
 
     match Option::<Helper>::deserialize(deserializer)? {
         Some(Helper::Str(s)) => Ok(Some(s)),
+        // `readme = true` is the default name, `false` turns the default off.
+        Some(Helper::Bool(true)) => Ok(Some("README.md".to_string())),
+        Some(Helper::Bool(false)) => Ok(Some(String::new())),
         _ => Ok(None),
     }
 }
@@ -39,6 +41,11 @@ use std::path::PathBuf;
 pub struct TomlTest {
     pub name: String,
     pub path: Option<String>,
+    /// Of an example only.
+    #[serde(default, rename = "crate-type", alias = "crate_type")]
+    pub crate_type: Vec<String>,
+    #[serde(default)]
+    pub doc: Option<bool>,
     #[serde(rename = "required-features", alias = "required_features")]
     pub required_features: Option<Vec<String>>,
     #[serde(default)]
@@ -132,6 +139,13 @@ pub struct TomlPackage {
     pub authors: Option<Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_maybe_inherited_string")]
     pub license: Option<String>,
+    #[serde(
+        default,
+        rename = "license-file",
+        alias = "license_file",
+        deserialize_with = "deserialize_maybe_inherited_string"
+    )]
+    pub license_file: Option<String>,
     #[serde(default, deserialize_with = "deserialize_maybe_bool_or_string")]
     pub readme: Option<String>,
     #[serde(
@@ -204,6 +218,8 @@ pub struct TomlBin {
     pub test: Option<bool>,
     #[serde(default)]
     pub doctest: Option<bool>,
+    #[serde(default)]
+    pub doc: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

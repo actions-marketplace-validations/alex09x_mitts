@@ -24,8 +24,9 @@ pub(crate) mod source_path;
 mod trim_paths;
 use std::process::Command;
 
-/// Prepares and configures the `Command` for a `RustcInvocation`.
-/// Returns `(cmd, clean_crate, is_pipelined_lib)`.
+/// Prepares and configures the `Command` for a `RustcInvocation`. Returns it with the name
+/// rustc gives an executable of the unit (without the target's suffix) and whether the unit is
+/// a library that pipelines.
 pub fn build_compiler_command(inv: &RustcInvocation) -> Result<(Command, String, bool)> {
     build_compiler_command_with_linker(inv, None)
 }
@@ -45,11 +46,8 @@ pub(super) fn build_compiler_command_with_linker(
         }
     }
 
-    let clean_crate = if inv.unit.kind == "test" && inv.unit.target_name.ends_with("_unit_test") {
-        inv.unit.package_name.replace('-', "_")
-    } else {
-        inv.unit.target_name.replace('-', "_")
-    };
+    let clean_crate = super::crate_names::crate_name(inv.unit);
+    let role = super::crate_names::file_name_role(inv.unit);
     let edition = inv.unit.edition.as_deref().unwrap_or("2015");
     let profile = super::profile::resolve_unit_profile_for(
         &inv.unit.manifest_path,
@@ -70,15 +68,10 @@ pub(super) fn build_compiler_command_with_linker(
         inv.unit.kind.as_str(),
         "proc-macro" | "custom-build" | "build-script"
     );
-    let is_primary_target = inv.unit.is_primary && (!inv.unit.for_host || is_host_kind);
-    // The mode the action key uses: a non-primary unit is compiled by rustc for `clippy`
-    // exactly as for `check`, so both must agree on its crate identity and session.
-    let effective_mode = if inv.mode == BuildMode::Clippy && !is_primary_target {
-        BuildMode::Check
-    } else {
-        inv.mode
-    };
-    let incremental_dir = incremental::session_root(inv, &profile, effective_mode);
+    let is_primary_target = inv.unit.is_primary_target();
+    // The session is the unit's only while this process holds it; the identity always is.
+    let is_incremental = incremental::applies(inv.unit, &profile);
+    let incremental_dir = incremental::held_session(inv.out_dir).filter(|_| is_incremental);
     let compiler_bin = if inv.mode == BuildMode::Clippy && is_primary_target {
         resolve_clippy_driver()
     } else {
@@ -128,22 +121,29 @@ pub(super) fn build_compiler_command_with_linker(
     cmd.args(["--edition", edition]);
 
     let is_build_script = matches!(inv.unit.kind.as_str(), "custom-build" | "build-script");
-    let is_bin = matches!(inv.unit.kind.as_str(), "bin" | "example") || is_build_script;
+    let is_bin = matches!(inv.unit.kind.as_str(), "bin" | "example")
+        && inv.unit.library_example.is_empty()
+        || is_build_script;
     let is_test = inv.unit.kind == "test" || inv.unit.kind == "custom-test";
     let is_proc_macro = inv.unit.kind == "proc-macro";
-    let native_crate_types = crate_types::for_unit_kind(&inv.unit.kind);
+    let native_crate_types = crate_types::of(inv.unit);
     let is_check_only = (inv.mode == BuildMode::Check || inv.mode == BuildMode::Clippy)
         && (!inv.unit.for_host || (inv.mode == BuildMode::Clippy && is_build_script));
 
     let meta_arg = format!("metadata={short_key}");
-    let extra_fn_arg = format!("extra-filename=-{short_key}");
+    let file_suffix = |key: &str| match role {
+        Some(role) => format!("-{role}-{key}"),
+        None => format!("-{key}"),
+    };
+    let extra_fn_arg = format!("extra-filename={}", file_suffix(&short_key));
+    let mut executable = clean_crate.clone();
     // Units whose output names carry the metadata suffix (`-C extra-filename`).
     let keyed_output = if is_test {
         is_check_only
     } else {
         is_proc_macro || is_check_only || (!is_bin && native_crate_types.is_empty())
     };
-    let meta_pair: Vec<&str> = if incremental_dir.is_some() {
+    let meta_pair: Vec<&str> = if is_incremental {
         Vec::new()
     } else {
         vec!["-C", &meta_arg, "-C", &extra_fn_arg]
@@ -162,6 +162,9 @@ pub(super) fn build_compiler_command_with_linker(
         cmd.args([check_or_link_emit, "--extern", "proc_macro"]);
         if is_check_only {
             cmd.args(&meta_pair);
+        } else if role.is_some() && !is_incremental {
+            cmd.args(["-C", &extra_fn_arg]);
+            executable.push_str(&file_suffix(&short_key));
         }
     } else if is_proc_macro {
         cmd.args([
@@ -328,7 +331,12 @@ pub(super) fn build_compiler_command_with_linker(
         for f in &dir.flags {
             cmd.args(f.split_whitespace());
         }
-        for a in dir.link_args_for(&inv.unit.kind, &inv.unit.target_name) {
+        // `rustc-link-arg-examples` is for examples that are programs.
+        let link_kind = match inv.unit.library_example.is_empty() {
+            true => inv.unit.kind.as_str(),
+            false => "library example",
+        };
+        for a in dir.link_args_for(link_kind, &inv.unit.target_name) {
             cmd.args(["-C", &format!("link-arg={a}")]);
         }
     }
@@ -444,7 +452,7 @@ pub(super) fn build_compiler_command_with_linker(
             crate_types::is_path_package(inv.unit),
             unit_triple,
         );
-    if native_library && incremental_dir.is_none() {
+    if native_library && !is_incremental {
         cmd.args(["-C", &meta_arg]);
         if native_library_suffixed {
             cmd.args(["-C", &extra_fn_arg]);
@@ -491,21 +499,24 @@ pub(super) fn build_compiler_command_with_linker(
             super::compiler_remap::append_aliases(&mut cmd, inv.out_dir, &recorded);
         }
     }
-    if incremental_dir.is_some() {
+    if is_incremental {
         // The arguments rustc really gets for this unit, filtered as the action key is.
         let unit_is_host = inv.unit.for_host || is_host_kind;
         let forwarded = diagnostics::forwarded_extra_args(inv, unit_is_host, is_primary_target);
         let stable = incremental::stable_metadata_key(
             inv,
             &profile,
-            effective_mode,
+            inv.unit.effective_mode(inv.mode),
             &forwarded,
             &target_rustflags,
             explicit_target.as_deref(),
         );
         cmd.args(["-C", &format!("metadata={stable}")]);
-        if keyed_output || native_library_suffixed {
-            cmd.args(["-C", &format!("extra-filename=-{stable}")]);
+        if keyed_output || native_library_suffixed || role.is_some() {
+            cmd.args(["-C", &format!("extra-filename={}", file_suffix(&stable))]);
+            if role.is_some() {
+                executable.push_str(&file_suffix(&stable));
+            }
         }
     }
 
@@ -528,7 +539,7 @@ pub(super) fn build_compiler_command_with_linker(
         is_host,
         is_primary_target,
     );
-    Ok((cmd, clean_crate, is_pipelined_lib))
+    Ok((cmd, executable, is_pipelined_lib))
 }
 
 /// Whether a unit compiles the package's library target: the library itself, in any crate

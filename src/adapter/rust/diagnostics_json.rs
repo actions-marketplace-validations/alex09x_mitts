@@ -21,24 +21,9 @@
 //! the CLI to send to stderr.
 
 use super::types::PlannedCompilationUnit;
+use super::unit_output::failed::closing_counts;
 use serde_json::{json, Value};
-
-/// The `target` object of a record. `kind` and `crate_types` are the unit's crate-type list.
-fn target_json(unit: &PlannedCompilationUnit) -> Value {
-    let kinds: Vec<&str> = unit
-        .kind
-        .split(',')
-        .map(str::trim)
-        .filter(|kind| !kind.is_empty())
-        .collect();
-    json!({
-        "kind": kinds,
-        "crate_types": kinds,
-        "name": unit.target_name,
-        "src_path": unit.src_path,
-        "edition": unit.edition.as_deref().unwrap_or("2015"),
-    })
-}
+use std::cell::OnceCell;
 
 /// A diagnostic is a JSON object carrying rustc's `message`, `level` and `spans`.
 fn is_diagnostic(value: &Value) -> bool {
@@ -49,26 +34,32 @@ fn is_diagnostic(value: &Value) -> bool {
 }
 
 /// Wraps every diagnostic line of `output` in a `compiler-message` record for `unit`. Other
-/// lines are kept as they are. The result has one line per record or passed-through line.
+/// lines are kept as they are. rustc's closing `aborting due to ...` is no diagnostic of the
+/// code: like Cargo, the build says it on stderr with the name of the crate. The result has
+/// one line per record or passed-through line.
 pub fn wrap(unit: &PlannedCompilationUnit, output: &str) -> String {
-    let target = target_json(unit);
+    let (target, package) = (OnceCell::new(), OnceCell::new());
     let mut lines = String::new();
     for line in output.lines().filter(|line| !line.trim().is_empty()) {
         match serde_json::from_str::<Value>(line) {
+            Ok(message) if is_diagnostic(&message) && closing_counts(&message).is_some() => {}
             Ok(message) if is_diagnostic(&message) => {
                 // Written by hand so `reason` comes first, in Cargo's key order; a map would
                 // sort the keys alphabetically.
                 lines.push_str(&format!(
                     "{{\"reason\":\"compiler-message\",\"package_id\":{},\"manifest_path\":{},\"target\":{},\"message\":{}}}",
-                    json!(unit.package_id),
+                    json!(package.get_or_init(|| super::cargo_json::package_of(unit))),
                     json!(unit.manifest_path),
-                    target,
+                    target.get_or_init(|| super::cargo_json::target::of_unit(unit)),
                     message,
                 ));
+                lines.push('\n');
             }
-            _ => lines.push_str(line),
+            _ => {
+                lines.push_str(line);
+                lines.push('\n');
+            }
         }
-        lines.push('\n');
     }
     lines
 }
@@ -99,7 +90,12 @@ mod tests {
         let wrapped = wrap(&unit(), DIAGNOSTIC);
         let record: Value = serde_json::from_str(wrapped.trim_end()).unwrap();
         assert_eq!(record["reason"], "compiler-message");
-        assert_eq!(record["package_id"], "demo@0.1.0");
+        // On Windows the path has the current drive in front.
+        let id = record["package_id"].as_str().unwrap();
+        assert!(
+            id.starts_with("path+file:///") && id.ends_with("/w/demo#0.1.0"),
+            "{id}"
+        );
         assert_eq!(record["manifest_path"], "/w/demo/Cargo.toml");
         assert_eq!(record["target"]["name"], "demo");
         assert_eq!(record["target"]["kind"], json!(["lib"]));
@@ -126,6 +122,19 @@ mod tests {
         assert_eq!(lines[0], "wrapper says hi");
         assert!(lines[1].starts_with("{\"reason\":\"compiler-message\""));
         assert_eq!(lines[2], "{\"not\":\"a diagnostic\"}");
+    }
+
+    #[test]
+    fn rustcs_closing_line_is_no_record() {
+        let closing = r#"{"$message_type":"diagnostic","message":"aborting due to 1 previous error","code":null,"level":"error","spans":[],"children":[],"rendered":"error: aborting due to 1 previous error\n\n"}"#;
+        let wrapped = wrap(&unit(), &format!("{DIAGNOSTIC}\n{closing}\n"));
+        assert_eq!(wrapped.lines().count(), 1, "{wrapped}");
+        assert!(wrapped.contains("mismatched types"), "{wrapped}");
+        // An error of the code with the same words has a place in it.
+        let own = closing.replace("\"spans\":[]", "\"spans\":[{\"file_name\":\"src/lib.rs\"}]");
+        assert_eq!(wrap(&unit(), &own).lines().count(), 1);
+        let worded = closing.replace("1 previous error", "missing schema");
+        assert_eq!(wrap(&unit(), &worded).lines().count(), 1);
     }
 
     #[test]

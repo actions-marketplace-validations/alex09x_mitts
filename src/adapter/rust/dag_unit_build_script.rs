@@ -10,6 +10,7 @@
 
 pub mod compile;
 pub mod keys;
+pub mod results;
 pub mod script_inputs;
 
 pub(crate) use keys::prepare_unit_build_script_keys;
@@ -18,7 +19,10 @@ use super::build_script::execute_build_script_with_key;
 use super::build_script_directives::BuildScriptDirectives;
 use super::dag_cache::ExecutionContext;
 use super::types::PlannedCompilationUnit;
-use crate::adapter::rust::dag_unit_build_script::keys::register_directives_in_ctx;
+use super::unit_output::UnitFailure;
+use crate::adapter::rust::dag_unit_build_script::keys::{
+    register_directives_in_ctx, register_watched_in_ctx,
+};
 use anyhow::{bail, Result};
 use std::collections::HashMap;
 use std::fs;
@@ -41,6 +45,7 @@ pub(crate) fn create_unit_staging_dir(
                 unit,
                 clean_crate,
                 ctx.opt.release,
+                ctx.opt.mode,
             )
         })
         .flatten();
@@ -105,10 +110,9 @@ pub(crate) fn run_build_script_if_needed<'a>(
         &config_dir,
     )? {
         register_directives_in_ctx(unit, &directives, ctx);
+        register_watched_in_ctx(unit, &directives, ctx);
         return Ok((Some(directives), None, None, None));
     }
-    // Where the script's `[env]` comes from, for the freshness checks below.
-    let env_dir = super::cargo_config::env_config_dir(unit);
 
     let extern_crates = super::dag_unit_externs::build_script_externs(
         unit,
@@ -131,10 +135,19 @@ pub(crate) fn run_build_script_if_needed<'a>(
         }
     }
 
-    // 1. Check CAS execution cache BEFORE allocating any staging directory or jobserver token
-    let (cached_directives, build_key_opt) = if ctx.opt.no_cache {
-        (None, None)
-    } else {
+    // What the result depends on that is not the same for the whole build.
+    let request = {
+        let mut env: Vec<_> = build_dep_env.iter().collect();
+        env.sort();
+        let (package, manifest) = (&unit.package_id, &unit.manifest_path);
+        let (for_host, features) = (unit.for_host, &unit.features);
+        format!("{package}\n{manifest:?}\n{for_host}\n{features:?}\n{extern_crates:?}\n{env:?}")
+    };
+    // Held until the result is settled: the package's other units wait for it here.
+    let slot = ctx.script_results.map(|results| results.slot(&request));
+    let mut settled = slot.as_ref().map(|slot| slot.hold());
+    let is_first = settled.as_ref().is_none_or(|settled| settled.is_none());
+    let restore = || {
         super::build_script::try_restore_build_script_with_key(
             unit,
             ctx.opt.release,
@@ -143,7 +156,15 @@ pub(crate) fn run_build_script_if_needed<'a>(
             Some(&artifacts_dir),
             &extern_crates,
             Some(&build_dep_env),
-        )?
+        )
+    };
+
+    // 1. Check CAS execution cache BEFORE allocating any staging directory or jobserver token
+    let is_there = |d: &BuildScriptDirectives| d.out_dir.as_ref().is_none_or(|out| out.is_dir());
+    let (cached_directives, build_key_opt) = match settled.as_deref() {
+        Some(Some((d, key))) if is_there(d) => (Some(d.clone()), key.clone()),
+        _ if ctx.opt.no_cache => (None, None),
+        _ => restore()?,
     };
     // A cached script that writes into a writable OUT_DIR (`scratch`) is restored only where
     // its writes are present; elsewhere (another project, after `clean`) it runs again.
@@ -176,45 +197,9 @@ pub(crate) fn run_build_script_if_needed<'a>(
             )?),
             None => None,
         };
-        let session_key = build_key_opt
-            .as_ref()
-            .map(|key| format!("__build_script_session__:{key}"));
-        let pkg_dir = unit
-            .manifest_path
-            .parent()
-            .unwrap_or(std::path::Path::new("."));
-        let session_result = session_key
-            .as_ref()
-            .and_then(|key| {
-                ctx.resolved_keys.and_then(|keys| {
-                    keys.lock()
-                        .unwrap()
-                        .get(key)
-                        .and_then(|value| toml::from_str::<BuildScriptDirectives>(value).ok())
-                })
-            })
-            .filter(|directives| {
-                directives.is_fresh_with_missing(pkg_dir, &env_dir, true)
-                    && directives
-                        .out_dir
-                        .as_ref()
-                        .is_some_and(|out| out.starts_with(ctx.cas.root()) && out.is_dir())
-            });
-        let rechecked = if session_result.is_some() {
-            session_result
-        } else if build_key_opt.is_some() {
-            super::build_script::try_restore_build_script_with_key(
-                unit,
-                ctx.opt.release,
-                &unit.features,
-                ctx.opt.target_triple.as_deref(),
-                Some(&artifacts_dir),
-                &extern_crates,
-                Some(&build_dep_env),
-            )?
-            .0
-        } else {
-            None
+        let rechecked = match build_key_opt {
+            Some(_) => restore()?.0,
+            None => None,
         };
         // A result published while we waited (another worktree of the swarm ran the
         // script) is used like a first-try hit: the clippy pass over build.rs below still
@@ -261,29 +246,27 @@ pub(crate) fn run_build_script_if_needed<'a>(
                 !ctx.opt.no_cache,
                 ctx.jobserver.and_then(|j| j.auth()),
                 &build_dep_link_searches,
+                ctx.opt.effective_diagnostic_format(),
             ) {
                 Ok(d) => d,
                 Err(err) => {
                     let _ = fs::remove_dir_all(&staging_dir);
-                    let pkg_dir = unit
-                        .manifest_path
-                        .parent()
-                        .unwrap_or(std::path::Path::new("."));
                     // The may-write mark of this failed attempt goes; a failure to remove it
                     // is reported after the build failure, never instead of it.
                     let cleanup = script_cache_dir.as_ref().map_or(Ok(()), |(dir, _)| {
                         super::writable_out_dir::unmark_after_failure(dir, marked_now)
                     });
-                    let note = cleanup
-                        .err()
-                        .map(|e| format!("\n(also: {e:#})"))
-                        .unwrap_or_default();
-                    bail!(
-                        "rustc failed for unit '{}' (exit code 1):\n  command: rustc build.rs\n  cwd: {}\n{}{note}",
-                        unit.unit_id(),
-                        pkg_dir.display(),
-                        err
-                    );
+                    let text = match cleanup {
+                        Ok(()) => format!("{err:#}"),
+                        Err(error) => format!("{err:#}\n(also: {error:#})"),
+                    };
+                    if let Some(failed) = err.downcast_ref::<compile::ScriptNotCompiled>() {
+                        super::unit_output::publish_failed(ctx, &script_unit(unit), &failed.output);
+                        return Err(UnitFailure::shown(text).into());
+                    } else if err.is::<UnitFailure>() {
+                        return Err(UnitFailure::new(text).into());
+                    }
+                    bail!(text);
                 }
             };
             if let Some((dir, key)) = script_cache_dir.as_ref() {
@@ -295,23 +278,20 @@ pub(crate) fn run_build_script_if_needed<'a>(
                     marked_now,
                 )?;
             }
-            if d.rerun_if_changed_hashes
-                .values()
-                .any(|hash| hash == "<missing>")
-                && d.out_dir
-                    .as_ref()
-                    .is_some_and(|out| out.starts_with(ctx.cas.root()) && out.is_dir())
-                && d.is_fresh_with_missing(pkg_dir, &env_dir, true)
-            {
-                if let (Some(keys), Some(key), Ok(value)) =
-                    (ctx.resolved_keys, session_key.as_ref(), toml::to_string(&d))
-                {
-                    keys.lock().unwrap().insert(key.clone(), value);
-                }
-            }
             (d, Some(staging_dir), Some(job_reservation))
         }
     };
+    // Also when the script watches a file that is not there: it has run in this build. What an
+    // uncached build made, or one that could not store it, is in the staging directory of this
+    // unit alone, which goes with the unit.
+    let is_shared = script_cache_dir.as_ref().is_some_and(|(stored, _)| {
+        let out_dir = directives.out_dir.as_ref();
+        out_dir.is_none_or(|out| out.starts_with(stored) && out.is_dir())
+    });
+    if let Some(settled) = settled.as_mut().filter(|_| is_shared) {
+        **settled = Some((directives.clone(), build_key_opt.clone()));
+    }
+    drop(settled);
 
     if ctx.opt.mode == super::types::BuildMode::Clippy && unit.is_primary {
         let already_linted = ctx.resolved_keys.is_some_and(|rk| {
@@ -321,7 +301,8 @@ pub(crate) fn run_build_script_if_needed<'a>(
                 .is_some()
         });
         if !already_linted {
-            if let Some(build_rs) = super::build_script::resolve_build_script_path(unit) {
+            let bs_unit = script_unit(unit);
+            if bs_unit.src_path.is_file() {
                 let _clippy_job = if retained_job.is_none() {
                     Some(super::dag_unit::acquire_unit_job_token(ctx)?)
                 } else {
@@ -331,11 +312,6 @@ pub(crate) fn run_build_script_if_needed<'a>(
                     Some(ref s) => (s.clone(), false),
                     None => (create_staging_dir(ctx.cas.root(), clean_crate)?, true),
                 };
-                let mut bs_unit = unit.clone();
-                bs_unit.kind = "custom-build".to_string();
-                bs_unit.target_name = "build_script_build".to_string();
-                bs_unit.src_path = build_rs;
-                bs_unit.for_host = true;
                 let bs_out = temp_stage.0.join("clippy_build_script");
                 let extra_compiler_args = ctx.opt.effective_compiler_args();
                 let active_bdeps = super::build_deps::active_dir();
@@ -361,27 +337,20 @@ pub(crate) fn run_build_script_if_needed<'a>(
                     let _ = fs::remove_dir_all(&temp_stage.0);
                 }
                 let out = out_res?;
-                if !out.stderr.is_empty() {
-                    let shown = super::unit_output::shown_text(ctx, unit, &out.stderr);
-                    let mut msgs = ctx.compiler_messages.lock().unwrap();
-                    if !msgs.contains(&shown) {
-                        msgs.push(shown.clone());
-                        if let Some(ref cb) = ctx.opt.progress {
-                            cb.0(super::types::BuildProgressEvent::CompilerMessage(shown));
-                        }
-                    }
-                }
                 if !out.success {
                     if let Some(ref s) = staging_dir_opt {
                         let _ = fs::remove_dir_all(s);
                     }
-                    bail!(
+                    super::unit_output::publish_failed(ctx, &bs_unit, &out);
+                    return Err(UnitFailure::shown(format!(
                         "clippy failed for build.rs of unit '{}' (exit code {}):\n{}",
                         unit.unit_id(),
                         out.exit_code,
                         out.stderr
-                    );
+                    ))
+                    .into());
                 }
+                super::unit_output::publish(ctx, &bs_unit, &out.stderr);
             }
         }
     }
@@ -400,8 +369,22 @@ pub(crate) fn run_build_script_if_needed<'a>(
 
     show_warnings(ctx, unit, &directives.warnings);
     register_directives_in_ctx(unit, &directives, ctx);
+    if is_first {
+        register_watched_in_ctx(unit, &directives, ctx);
+    }
 
     Ok((Some(directives), staging_dir_opt, retained_job, stage_guard))
+}
+
+/// The unit of `unit`'s build script, which Clippy lints and a compile error names.
+fn script_unit(unit: &PlannedCompilationUnit) -> PlannedCompilationUnit {
+    PlannedCompilationUnit {
+        kind: "custom-build".to_string(),
+        target_name: "build_script_build".to_string(),
+        src_path: super::build_script::resolve_build_script_path(unit).unwrap_or_default(),
+        for_host: true,
+        ..unit.clone()
+    }
 }
 
 /// A build script's `cargo:warning=` lines, as Cargo shows them: `warning: <pkg>@<version>:
@@ -409,11 +392,7 @@ pub(crate) fn run_build_script_if_needed<'a>(
 /// hides the warnings of registry and git packages unless `-vv`, which prints the
 /// script's whole output).
 fn show_warnings(ctx: &ExecutionContext, unit: &PlannedCompilationUnit, warnings: &[String]) {
-    let from_registry_or_git = !unit.is_workspace
-        && super::features::parse_package_id_source(&unit.package_id).is_some_and(|s| {
-            s.starts_with("registry+") || s.starts_with("sparse+") || s.starts_with("git+")
-        });
-    if warnings.is_empty() || from_registry_or_git {
+    if warnings.is_empty() || super::unit_output::from_registry_or_git(unit) {
         return;
     }
     for text in warnings {

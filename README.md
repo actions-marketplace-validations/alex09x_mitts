@@ -158,7 +158,8 @@ curl -fsSL https://mittsbuild.com/install.sh | sh
 
 Prebuilt for Linux on x86-64, ARM64 and RISC-V 64 (from 0.5.10) and macOS on Apple
 Silicon; elsewhere the installer builds the same version from crates.io if Cargo is
-installed.
+installed. Release archives from 0.6.7 have a build provenance attestation, which the GitHub
+CLI [can check](docs/release-installation.md#verify-a-download).
 
 On Windows (x86-64, PowerShell; from 0.5.0):
 
@@ -421,13 +422,11 @@ remote execution — but require their own build files instead of `Cargo.toml`.
 Mitts is pre-release. Know these before you rely on it:
 
 - S3 is off by default. Only grant write access to trusted builders. CMake builds can upload binaries and diagnostics.
-- **Some units are never cached:** crates of type `cdylib`, `dylib` or
-  `staticlib`, and crates whose `env!` reads cannot be tracked. They always
-  build; they are reported by `mitts explain`.
+- Mitts rebuilds crates with untrackable `env!` reads. Check eligibility with `mitts explain`.
 - **Workspace crates across checkouts.** Your own crates stay in each
   checkout's `target/` unless `MITTS_SHARE_WORKSPACE_CRATES=1` is set. With it,
   they are reused across worktrees only when their key can be made path-independent (no
-  `CARGO_MANIFEST_DIR` reads, no build script, no declared impure proc macro).
+  `CARGO_MANIFEST_DIR` / `CARGO_MANIFEST_PATH` reads, no build script, no declared impure proc macro).
   Otherwise the key includes the absolute path. On macOS the linker's debug
   stabs are written relative to the workspace (`-oso_prefix`), so linked
   binaries are shared too; start the debugger in the workspace root for it to

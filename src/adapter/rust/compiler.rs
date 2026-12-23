@@ -56,19 +56,17 @@ impl<'a> RustcInvocation<'a> {
     where
         F: FnOnce(&Path),
     {
-        let (mut cmd, clean_crate, is_pipelined_lib) =
+        let (mut cmd, executable, is_pipelined_lib) =
             super::compiler_args::build_compiler_command_with_linker(&self, native_linker)?;
 
-        let command_line = format!("{:?}", cmd);
         let working_dir = cmd.get_current_dir().map(Path::to_path_buf);
         let verbosity = crate::core::verbosity::level();
+        let command_line = crate::core::verbosity::render_command(&cmd, verbosity >= 2);
         if verbosity >= 1 {
-            eprintln!(
-                "     Running `{}`",
-                crate::core::verbosity::render_command(&cmd, verbosity >= 2)
-            );
+            eprintln!("     Running `{command_line}`");
         }
         let link_report = super::link_timing::report_of(&cmd);
+        let linker_stand_in = super::link_timing::stand_in(&cmd);
         let running = super::unit_watch::track_rustc(self.unit, &cmd);
         if is_pipelined_lib && super::unit_watch::emits_metadata(&cmd) {
             // rustc writes the `.rmeta` when its front end is done: the rest is codegen.
@@ -84,7 +82,7 @@ impl<'a> RustcInvocation<'a> {
         #[cfg(windows)]
         let _args_file = response::shorten(&mut cmd, self.out_dir)?;
 
-        let (success, mut exit_code, stdout, stderr, mut primary_output, mut metadata_output) =
+        let (status, mut exit_code, stdout, mut stderr, mut primary_output, mut metadata_output) =
             if is_pipelined_lib {
                 let preserve_json = super::compiler_args::diagnostics::resolve_diagnostic_format(
                     self.extra_compiler_args,
@@ -96,7 +94,7 @@ impl<'a> RustcInvocation<'a> {
                     on_metadata,
                 )?;
                 (
-                    res.success,
+                    res.status,
                     res.exit_code,
                     res.stdout,
                     res.stderr,
@@ -108,14 +106,17 @@ impl<'a> RustcInvocation<'a> {
                     format!("Failed to execute rustc for unit '{}'", self.unit.unit_id())
                 })?;
                 let code = output.status.code().unwrap_or(1);
-                let success = output.status.success();
                 let stdout = String::from_utf8_lossy(&output.stdout).to_string();
                 let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-                (success, code, stdout, stderr, None, None)
+                (output.status, code, stdout, stderr, None, None)
             };
 
+        let success = status.success();
         if !success {
             exit_code = 101;
+            if let Some((stand_in, linker)) = &linker_stand_in {
+                stderr = stderr.replace(stand_in, linker);
+            }
         }
         let link_time = link_report.as_deref().and_then(super::link_timing::collect);
 
@@ -123,20 +124,21 @@ impl<'a> RustcInvocation<'a> {
             if let Some(cwd) = &working_dir {
                 super::dep_info::absolute::absolutize_dir(self.out_dir, cwd);
             }
-            let is_bin = self.unit.kind == "bin" || self.unit.kind == "example";
+            let is_bin = matches!(self.unit.kind.as_str(), "bin" | "example")
+                && self.unit.library_example.is_empty();
             let is_test = self.unit.kind == "test" || self.unit.kind == "custom-test";
             let is_check_or_clippy_ws = self.unit.is_workspace
                 && (self.mode == BuildMode::Check || self.mode == BuildMode::Clippy);
             if (is_bin || is_test) && !is_check_or_clippy_ws {
-                // rustc names the executable after the crate, with the target's suffix
-                // (`.exe` on Windows, `.wasm` on WebAssembly, `.js` with Emscripten).
-                let plain = self.out_dir.join(&clean_crate);
+                // rustc adds the target's suffix (`.exe` on Windows, `.wasm` on
+                // WebAssembly, `.js` with Emscripten).
+                let plain = self.out_dir.join(&executable);
                 let bin_path = if plain.is_file() {
                     plain
                 } else {
                     super::artifact_kind::EXE_SUFFIXES
                         .iter()
-                        .map(|s| self.out_dir.join(format!("{clean_crate}{s}")))
+                        .map(|s| self.out_dir.join(format!("{executable}{s}")))
                         .find(|p| p.is_file())
                         .unwrap_or(plain)
                 };
@@ -214,6 +216,7 @@ impl<'a> RustcInvocation<'a> {
         Ok(RustcOutput {
             success,
             exit_code,
+            status,
             stdout,
             stderr,
             command_line,
